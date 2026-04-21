@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyd
+*.pyo
+
+# YOLO model weights
+*.pt
+
+# Videos
+*.mp4
+*.avi
+*.mov
+
+# Output images (generated)
+*.png
+Figure_*.png
+
+# IDE
+.vscode/
+.idea/
