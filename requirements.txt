@@ -2,3 +2,6 @@ ultralytics
 opencv-python
 numpy
 matplotlib
+fastapi
+uvicorn[standard]
+python-multipart

@@ -2,17 +2,23 @@
 
 ## Quick Start
 
-### 1. Install dependencies
+### 1. Create and activate a virtual environment
 ```bash
-pip install ultralytics opencv-python numpy matplotlib
+python3 -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 ```
 
-### 2. Run on your video
+### 2. Install dependencies
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Run on your video
 ```bash
 python bench_press_tracker.py --video my_lift.mp4
 ```
 
-### 3. Save annotated video too
+### 4. Save annotated video too
 ```bash
 python bench_press_tracker.py --video my_lift.mp4 --save_output
 ```
