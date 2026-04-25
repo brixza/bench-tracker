@@ -5,3 +5,4 @@ matplotlib
 fastapi
 uvicorn[standard]
 python-multipart
+pillow

@@ -19,7 +19,8 @@ from typing import Optional
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
 
 from bench_press_tracker import BenchPressTracker
 
@@ -29,8 +30,17 @@ from bench_press_tracker import BenchPressTracker
 
 app = FastAPI(title="Bench Press Tracker API")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
+
+DEMO_VIDEO = Path("BenchBuddy/uploads/demo.mp4")
 
 # In-memory job store — replace with a DB in production
 jobs: dict[str, dict] = {}
@@ -156,12 +166,21 @@ def _run_analysis(
         tracker.write_annotated_video(phases, physics)
         output_path = video_path.with_stem(video_path.stem + "_tracked")
 
-        # Map phases to reps array for the frontend
-        full_rep = next((p for p in phases if p.phase == "full_rep"), None)
-        vel = physics.mean_concentric_velocity if physics else 0.0
+        # Map phases to reps array for the frontend (one entry per rep)
+        full_reps = [p for p in phases if p.phase == "full_rep"]
+        ascents   = [p for p in phases if p.phase == "ascent"]
         reps = []
-        if full_rep:
+        for i, full_rep in enumerate(full_reps):
+            # Per-rep mean concentric velocity from the matching ascent
+            asc = ascents[i] if i < len(ascents) else None
+            if physics is not None and asc is not None:
+                mask = (physics.timestamps >= asc.start_time) & (physics.timestamps <= asc.end_time)
+                v_asc = physics.velocity_ms[mask]
+                vel = float(np.mean(v_asc)) if len(v_asc) else 0.0
+            else:
+                vel = physics.mean_concentric_velocity if physics else 0.0
             reps.append({
+                "rep": i + 1,
                 "vel": round(vel, 3),
                 "time": round(full_rep.duration, 2),
                 "cls": _classify(vel),
@@ -207,6 +226,37 @@ def _run_analysis(
 # ─────────────────────────────────────────────────────────────────────────────
 # Routes
 # ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/")
+async def index():
+    return FileResponse("BenchBuddy/frontend/benchbuddy.html")
+
+
+@app.get("/demo", status_code=202)
+async def demo(
+    bar_weight: float = 40.0,
+    plate_diameter_px: float = 168.0,
+    unit: str = "kg",
+):
+    if not DEMO_VIDEO.exists():
+        raise HTTPException(status_code=404, detail="Demo video not found")
+
+    job_id = "demo"
+    # Re-run if not already done
+    if jobs.get(job_id, {}).get("status") != "done":
+        jobs[job_id] = {"status": "pending", "result": None, "output_path": None, "error": None}
+        loop = asyncio.get_event_loop()
+        loop.run_in_executor(
+            _executor,
+            _run_analysis,
+            job_id, DEMO_VIDEO,
+            bar_weight, None, 2.2,
+            plate_diameter_px, 0.45,
+            bar_weight, unit,
+        )
+
+    return {"job_id": job_id}
+
 
 @app.post("/analyze", status_code=202)
 async def analyze(

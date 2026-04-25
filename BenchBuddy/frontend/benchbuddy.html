@@ -664,10 +664,10 @@ function stopRec() {
 
 // ── API call ──────────────────────────────────────────────────────────────────
 async function submitVideo(ov) {
-  const mimeType  = recordedChunks[0]?.type || 'video/webm';
-  const ext       = mimeType.includes('mp4') ? '.mp4' : '.webm';
-  const blob      = new Blob(recordedChunks, { type: mimeType });
-  const formData  = new FormData();
+  const mimeType = recordedChunks[0]?.type || 'video/webm';
+  const ext      = mimeType.includes('mp4') ? '.mp4' : '.webm';
+  const blob     = new Blob(recordedChunks, { type: mimeType });
+  const formData = new FormData();
   formData.append('video', blob, 'session' + ext);
 
   const w = document.getElementById('weight-input').value;
@@ -675,28 +675,21 @@ async function submitVideo(ov) {
   formData.append('unit', unit);
 
   try {
-    // 1. Submit job
     const res = await fetch(`${BACKEND_URL}/analyze`, { method: 'POST', body: formData });
-    if (!res.ok) { throw new Error('Upload failed: ' + res.status); }
-    const { job_id } = await res.json();
-
-    // 2. Poll until done
-    let result;
-    while (true) {
-      await new Promise(r => setTimeout(r, 2000));
-      const poll = await fetch(`${BACKEND_URL}/jobs/${job_id}`);
-      const data = await poll.json();
-      if (data.status === 'done')   { result = data.result; break; }
-      if (data.status === 'failed') { throw new Error(data.error || 'Analysis failed'); }
-    }
-
     ov.classList.remove('show');
-    renderResults(result.reps, result.weight, (result.unit || unit).toUpperCase(), job_id);
+    if (res.ok) {
+      const { job_id } = await res.json();
+      console.log('[BenchBuddy] Uploaded — job_id:', job_id);
+      document.getElementById('rec-txt').textContent = 'SENT';
+      setTimeout(() => goTo('home'), 1200);
+    } else {
+      console.error('Upload failed:', res.status);
+      goTo('home');
+    }
   } catch(e) {
     console.error('API error:', e);
     ov.classList.remove('show');
-    alert('Could not reach server. Showing demo instead.');
-    loadDemo();
+    goTo('home');
   }
 }
 
@@ -749,7 +742,6 @@ function renderResults(reps, weight, unitLabel, annotatedVideo) {
       vm.insertBefore(vEl, vm.firstChild);
     }
     vEl.src = `${BACKEND_URL}/video/${annotatedVideo}`;
-    vEl.load();
   } else if (vEl) {
     vEl.removeAttribute('src');
   }

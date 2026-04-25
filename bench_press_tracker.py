@@ -179,44 +179,12 @@ class BenchPressTracker:
         ts     = [fd.timestamp for fd in detected]
 
         smoothed_y = self._smooth(ys, window=7)
-        velocity   = np.gradient(smoothed_y)  # px/frame
+        velocity   = np.gradient(smoothed_y)  # px/frame, positive = bar moving down
 
-        VELOCITY_THRESHOLD  = 3.0
-        SKIP_FRAMES         = 5
+        VELOCITY_THRESHOLD   = 3.0
+        SKIP_FRAMES          = 5
         MIN_DESCENT_DURATION = 0.3
-        MIN_DESCENT_TRAVEL  = 80.0
-
-        descent_start_idx = None
-        bottom_idx = None
-        for i in range(max(1, SKIP_FRAMES), len(velocity) - 3):
-            if not all(velocity[i:i+3] > VELOCITY_THRESHOLD):
-                continue
-            candidate_bottom = None
-            for j in range(i + 1, len(velocity) - 1):
-                if velocity[j] > 0 and velocity[j + 1] < 0:
-                    candidate_bottom = j
-                    break
-            if candidate_bottom is None:
-                continue
-            duration = ts[candidate_bottom] - ts[i]
-            travel   = abs(smoothed_y[candidate_bottom] - smoothed_y[i])
-            if duration >= MIN_DESCENT_DURATION and travel >= MIN_DESCENT_TRAVEL:
-                descent_start_idx = i
-                bottom_idx = candidate_bottom
-                break
-
-        ascent_end_idx = None
-        if bottom_idx is not None and descent_start_idx is not None:
-            bottom_y     = smoothed_y[bottom_idx]
-            half_descent = (smoothed_y[bottom_idx] - smoothed_y[descent_start_idx]) * 0.5
-            for i in range(bottom_idx + 1, len(velocity) - 1):
-                if smoothed_y[i] > bottom_y - half_descent:
-                    continue
-                if velocity[i] < 0 and velocity[i + 1] > -VELOCITY_THRESHOLD:
-                    ascent_end_idx = i + 1
-                    break
-            if ascent_end_idx is None:
-                ascent_end_idx = len(velocity) - 1
+        MIN_DESCENT_TRAVEL   = 80.0
 
         def make_result(phase, si, ei):
             return LiftResult(
@@ -229,12 +197,59 @@ class BenchPressTracker:
             )
 
         results: list[LiftResult] = []
-        if descent_start_idx is not None and bottom_idx is not None:
-            results.append(make_result("descent", descent_start_idx, bottom_idx))
-        if bottom_idx is not None and ascent_end_idx is not None:
-            results.append(make_result("ascent", bottom_idx, ascent_end_idx))
-        if descent_start_idx is not None and ascent_end_idx is not None:
+        search_from = SKIP_FRAMES
+
+        while search_from < len(velocity) - 5:
+            # ── Find next descent start ────────────────────────────────────
+            descent_start_idx = None
+            for i in range(search_from, len(velocity) - 3):
+                if all(velocity[i:i+3] > VELOCITY_THRESHOLD):
+                    descent_start_idx = i
+                    break
+
+            if descent_start_idx is None:
+                break
+
+            # ── Find bottom (velocity crosses + → -) ──────────────────────
+            bottom_idx = None
+            for j in range(descent_start_idx + 1, len(velocity) - 1):
+                if velocity[j] > 0 and velocity[j + 1] < 0:
+                    bottom_idx = j
+                    break
+
+            if bottom_idx is None:
+                break
+
+            # ── Validate descent quality ───────────────────────────────────
+            duration = ts[bottom_idx] - ts[descent_start_idx]
+            travel   = abs(smoothed_y[bottom_idx] - smoothed_y[descent_start_idx])
+            if duration < MIN_DESCENT_DURATION or travel < MIN_DESCENT_TRAVEL:
+                search_from = descent_start_idx + 1
+                continue
+
+            # ── Find ascent end ────────────────────────────────────────────
+            bottom_y     = smoothed_y[bottom_idx]
+            half_descent = (smoothed_y[bottom_idx] - smoothed_y[descent_start_idx]) * 0.5
+            ascent_end_idx = None
+            for i in range(bottom_idx + 1, len(velocity) - 1):
+                if smoothed_y[i] > bottom_y - half_descent:
+                    continue
+                if velocity[i] < 0 and velocity[i + 1] > -VELOCITY_THRESHOLD:
+                    ascent_end_idx = i + 1
+                    break
+            if ascent_end_idx is None:
+                ascent_end_idx = len(velocity) - 1
+
+            results.append(make_result("descent",  descent_start_idx, bottom_idx))
+            results.append(make_result("ascent",   bottom_idx,        ascent_end_idx))
             results.append(make_result("full_rep", descent_start_idx, ascent_end_idx))
+
+            print(f"[INFO] Rep {len([r for r in results if r.phase=='full_rep'])} detected: "
+                  f"{ts[descent_start_idx]:.2f}s → {ts[ascent_end_idx]:.2f}s "
+                  f"({ts[ascent_end_idx]-ts[descent_start_idx]:.2f}s)")
+
+            search_from = ascent_end_idx + SKIP_FRAMES
+
         return results
 
     # ── Physics ────────────────────────────────────────────────────────────
@@ -328,30 +343,86 @@ class BenchPressTracker:
         results: list[LiftResult],
         physics: Optional[PhysicsMetrics],
     ):
-        """Second pass: write video with bar position + physics overlay."""
-        out_path = self.video_path.with_stem(self.video_path.stem + "_tracked")
-        cap = cv2.VideoCapture(str(self.video_path))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        out = cv2.VideoWriter(str(out_path), fourcc, self.fps, (self.width, self.height))
-        print(f"[INFO] Writing annotated video → {out_path}")
+        """Second pass: write video with HUD-style overlay matching the BenchBuddy UI."""
+        from PIL import Image, ImageDraw, ImageFont
 
-        # Build per-frame physics lookup
+        FONT_DIR = Path(__file__).parent / "assets" / "fonts"
+        def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
+            path = FONT_DIR / name
+            return ImageFont.truetype(str(path), size) if path.exists() else ImageFont.load_default()
+
+        # Colours (RGBA)
+        CYAN   = (0,   212, 255, 255)
+        ORANGE = (255, 92,  26,  255)
+        GREEN  = (0,   255, 136, 255)
+        DIM    = (122, 143, 160, 255)
+        PANEL  = (15,  20,  25,  200)
+
+        PHASE_COL = {"descent": ORANGE, "ascent": GREEN}
+
+        S = self.height / 1920
+        f_big     = _font("BarlowCondensed-Bold.ttf",  int(110 * S))
+        f_mono    = _font("ShareTechMono-Regular.ttf", int(44  * S))
+        f_mono_sm = _font("ShareTechMono-Regular.ttf", int(32  * S))
+
+        def draw_panel(img: Image.Image, x0, y0, x1, y1):
+            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            ImageDraw.Draw(overlay).rectangle([x0, y0, x1, y1], fill=PANEL)
+            img.alpha_composite(overlay)
+            d = ImageDraw.Draw(img)
+            d.line([(x0, y0), (x1, y0)], fill=CYAN, width=max(2, int(3 * S)))
+            return d
+
+        def draw_hud_corners(draw, x0, y0, x1, y1):
+            size = int(50 * S)
+            w    = max(2, int(3 * S))
+            for px, py, sx, sy in [(x0, y0, 1, 1), (x1, y0, -1, 1),
+                                    (x0, y1, 1, -1), (x1, y1, -1, -1)]:
+                draw.line([(px, py), (px + sx * size, py)], fill=CYAN, width=w)
+                draw.line([(px, py), (px, py + sy * size)], fill=CYAN, width=w)
+
+        # Only show physics inside detected rep phases — idle frames have noisy
+        # acceleration (jitter amplified by np.gradient) that produces fake spikes
+        rep_frames: set[int] = set()
+        for r in results:
+            if r.phase in ("descent", "ascent"):
+                for fi in range(r.start_frame, r.end_frame + 1):
+                    rep_frames.add(fi)
+
         phys_by_frame: dict[int, tuple] = {}
         if physics is not None:
             detected = [fd for fd in self.frame_data if fd.bar_y is not None]
             for i, fd in enumerate(detected):
-                phys_by_frame[fd.frame_idx] = (
-                    physics.velocity_ms[i],
-                    physics.force_n[i],
-                    physics.power_w[i],
-                )
+                if fd.frame_idx in rep_frames:
+                    phys_by_frame[fd.frame_idx] = (
+                        float(physics.velocity_ms[i]),
+                        float(physics.force_n[i]),
+                        float(physics.power_w[i]),
+                    )
 
-        # Build phase label per frame
-        PHASE_COLOR = {
-            "descent": (0, 165, 255),   # orange
-            "ascent":  (0, 255, 0),     # green
-            "full_rep": (0, 0, 255),    # red
-        }
+        # Smoothed metrics — rolling average over 30 frames so numbers are readable
+        SMOOTH = 30
+        smoothed: dict[int, tuple] = {}
+        buf: list[tuple] = []
+        for fi in range(self.frame_count):
+            if fi in phys_by_frame:
+                buf.append(phys_by_frame[fi])
+            if buf:
+                w = buf[-SMOOTH:]
+                smoothed[fi] = tuple(float(np.mean([x[j] for x in w])) for j in range(3))
+
+        # Running peak values (update as new highs are hit during the video)
+        run_pv = run_pf = run_pp = 0.0
+        running_peaks: list[tuple] = []
+        for fi in range(self.frame_count):
+            if fi in smoothed:
+                v, f, p = smoothed[fi]
+                run_pv = max(run_pv, v)
+                run_pf = max(run_pf, f)
+                run_pp = max(run_pp, p)
+            running_peaks.append((run_pv, run_pf, run_pp))
+
+        # Phase lookup
         phase_by_frame: dict[int, str] = {}
         for r in results:
             if r.phase == "full_rep":
@@ -359,47 +430,153 @@ class BenchPressTracker:
             for fi in range(r.start_frame, r.end_frame + 1):
                 phase_by_frame[fi] = r.phase
 
+        # Pre-build graph arrays (all frames) — clamp power to >= 0
+        all_power = [max(0.0, phys_by_frame.get(fi, (0, 0, 0))[2]) for fi in range(self.frame_count)]
+        all_vel   = [phys_by_frame.get(fi, (0, 0, 0))[0] for fi in range(self.frame_count)]
+        # Use 95th percentile to avoid spikes dominating the scale
+        non_zero_power = [p for p in all_power if p > 0]
+        max_power = float(np.percentile(non_zero_power, 95)) if non_zero_power else 1.0
+        non_zero_vel = [abs(v) for v in all_vel if abs(v) > 0.01]
+        max_vel = float(np.percentile(non_zero_vel, 95)) if non_zero_vel else 1.0
+
+        out_path = self.video_path.with_stem(self.video_path.stem + "_tracked")
+        cap    = cv2.VideoCapture(str(self.video_path))
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        out    = cv2.VideoWriter(str(out_path), fourcc, self.fps, (self.width, self.height))
+        print(f"[INFO] Writing annotated video → {out_path}")
+
+        pad      = int(24  * S)
+        graph_h  = int(260 * S)
+
+        # Pre-compute graph x positions (same every frame)
+        n = self.frame_count
+        gx0, gx1 = pad, self.width - pad
+        inner_w  = gx1 - gx0 - int(24 * S)
+        graph_xs = [gx0 + int(12 * S) + int(i / max(n - 1, 1) * inner_w) for i in range(n)]
+
         frame_idx = 0
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
 
-            fd = self.frame_data[frame_idx] if frame_idx < len(self.frame_data) else None
-
-            # Bar position
-            if fd and fd.bar_y is not None:
-                cy = int(fd.bar_y)
-                cx = int(fd.bar_x)
-                cv2.circle(frame, (cx, cy), 12, (0, 255, 0), 3)
-                cv2.line(frame, (0, cy), (self.width, cy), (0, 200, 0), 1)
-
-            # Physics panel (top-left)
-            if frame_idx in phys_by_frame:
-                v, f, p = phys_by_frame[frame_idx]
-                metrics = [
-                    (f"Vel:   {v:+.2f} m/s", (0, 255, 255)),
-                    (f"Force: {f:.0f} N",     (0, 200, 255)),
-                    (f"Power: {p:.0f} W",     (0, 255, 200)),
-                ]
-                for i, (text, colour) in enumerate(metrics):
-                    cv2.putText(frame, text, (10, 70 + i * 36),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.85, colour, 2)
-
-            # Phase label (top-right)
+            fd    = self.frame_data[frame_idx] if frame_idx < len(self.frame_data) else None
             phase = phase_by_frame.get(frame_idx)
-            if phase:
-                colour = PHASE_COLOR.get(phase, (255, 255, 255))
-                label  = phase.upper()
-                (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 1.2, 3)
-                cv2.putText(frame, label, (self.width - tw - 20, 60),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.2, colour, 3)
 
-            # Timestamp footer
-            cv2.putText(frame, f"t={frame_idx/self.fps:.2f}s  frame:{frame_idx}",
-                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            img  = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
+            draw = ImageDraw.Draw(img)
 
-            out.write(frame)
+            # ── Bar position line ──────────────────────────────────────────
+            if fd and fd.bar_y is not None:
+                by  = int(fd.bar_y)
+                bx  = int(fd.bar_x)
+                col = PHASE_COL.get(phase, CYAN)
+                draw.line([(0, by), (self.width, by)], fill=(*col[:3], 180), width=max(2, int(3 * S)))
+                r = int(18 * S)
+                draw.ellipse([(bx - r, by - r), (bx + r, by + r)],
+                             outline=col, width=max(2, int(3 * S)))
+
+            # ── Left metrics panel ─────────────────────────────────────────
+            pw = int(440 * S)
+            ph = int(300 * S)
+            draw = draw_panel(img, pad, pad, pad + pw, pad + ph)
+
+            phase_col = PHASE_COL.get(phase, DIM) if phase else DIM
+            draw.text((pad + int(20 * S), pad + int(8 * S)),
+                      phase.upper() if phase else "IDLE",
+                      font=f_big, fill=phase_col)
+
+            sm = smoothed.get(frame_idx)
+            if sm:
+                v, f, p = sm
+                y = pad + int(120 * S)
+                for label, val, col in [
+                    ("VEL",   f"{v:+.2f} m/s", CYAN),
+                    ("FORCE", f"{f:.0f} N",     (*CYAN[:3], 200)),
+                    ("POWER", f"{p:.0f} W",     (*GREEN[:3], 200)),
+                ]:
+                    draw.text((pad + int(20 * S), y),
+                              label, font=f_mono_sm, fill=DIM)
+                    draw.text((pad + int(20 * S), y + int(26 * S)),
+                              val, font=f_mono, fill=col)
+                    y += int(80 * S)
+
+            # ── Peak values panel (top-right) ─────────────────────────────
+            pk_pv, pk_pf, pk_pp = running_peaks[frame_idx] if frame_idx < len(running_peaks) else (0.0, 0.0, 0.0)
+            ppw = int(380 * S)
+            pph = int(300 * S)
+            px0 = self.width - pad - ppw
+            draw = draw_panel(img, px0, pad, self.width - pad, pad + pph)
+            draw.text((px0 + int(20 * S), pad + int(8 * S)),
+                      "PEAK", font=f_big, fill=CYAN)
+            y = pad + int(120 * S)
+            for label, val, col in [
+                ("VEL",   f"{pk_pv:.2f} m/s", CYAN),
+                ("FORCE", f"{pk_pf:.0f} N",   (*CYAN[:3], 200)),
+                ("POWER", f"{pk_pp:.0f} W",   (*GREEN[:3], 200)),
+            ]:
+                draw.text((px0 + int(20 * S), y),
+                          label, font=f_mono_sm, fill=DIM)
+                draw.text((px0 + int(20 * S), y + int(26 * S)),
+                          val, font=f_mono, fill=col)
+                y += int(80 * S)
+
+            # ── Timestamp (below peak panel) ───────────────────────────────
+            ts_str = f"t={frame_idx / self.fps:.2f}s"
+            tw = draw.textlength(ts_str, font=f_mono_sm)
+            draw.text((self.width - tw - pad, pad + pph + int(8 * S)),
+                      ts_str, font=f_mono_sm, fill=DIM)
+
+            # ── Power curve graph (bottom) ─────────────────────────────────
+            gy0 = self.height - graph_h - pad
+            gy1 = self.height - pad
+            draw = draw_panel(img, gx0, gy0, gx1, gy1)
+
+            draw.text((gx0 + int(12 * S), gy0 + int(10 * S)),
+                      "POWER CURVE  (W)", font=f_mono_sm, fill=DIM)
+
+            inner_h = graph_h - int(70 * S)
+            zero_y  = gy0 + int(55 * S) + inner_h
+
+            # Zero baseline
+            draw.line([(gx0 + int(12 * S), zero_y), (gx1 - int(12 * S), zero_y)],
+                      fill=(*DIM[:3], 60), width=1)
+
+            # Build graph points
+            pts_power, pts_vel = [], []
+            for i in range(n):
+                x  = graph_xs[i]
+                py = zero_y - int((all_power[i] / max_power) * inner_h * 0.88)
+                vy = zero_y - int((all_vel[i]   / max_vel)   * inner_h * 0.88)
+                pts_power.append((x, py))
+                pts_vel.append((x, vy))
+
+            # Only draw up to current frame
+            visible = min(frame_idx + 1, n)
+
+            # Velocity (dim, behind power)
+            for i in range(1, visible):
+                draw.line([pts_vel[i - 1], pts_vel[i]],
+                          fill=(*CYAN[:3], 80), width=max(2, int(3 * S)))
+
+            # Power curve
+            for i in range(1, visible):
+                draw.line([pts_power[i - 1], pts_power[i]],
+                          fill=ORANGE, width=max(3, int(5 * S)))
+
+            # Current position marker
+            if frame_idx < n:
+                cx = graph_xs[frame_idx]
+                draw.line([(cx, gy0 + int(45 * S)), (cx, gy1 - int(8 * S))],
+                          fill=(*CYAN[:3], 200), width=max(1, int(2 * S)))
+
+            # ── HUD corner brackets ────────────────────────────────────────
+            margin = int(20 * S)
+            draw_hud_corners(draw, margin, margin,
+                             self.width - margin, self.height - margin)
+
+            rgb = img.convert("RGB")
+            out.write(cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR))
             frame_idx += 1
 
         cap.release()
